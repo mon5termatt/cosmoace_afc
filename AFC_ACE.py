@@ -1139,8 +1139,10 @@ class AceDryerHeater:
     stopped by TURN_OFF_HEATERS, which idle_timeout fires 10 minutes after
     the printer goes idle and print end/cancel macros fire too. That sweep
     reaches the heater as set_temp(0), so set_temp only ever starts the
-    dryer. Stops are explicit: AFC_ACE_DRYER_STOP, SET_HEATER_TEMPERATURE
-    TARGET=0 on Kalico (routed to the unit's own mux handler), or M112.
+    dryer. Kalico also calls check_not_calibrating() first — implement it as
+    a no-op or PRINT_END / TURN_OFF_HEATERS AttributeError and shut down.
+    Stops are explicit: AFC_ACE_DRYER_STOP, SET_HEATER_TEMPERATURE TARGET=0
+    on Kalico (routed to the unit's own mux handler), or M112.
     """
 
     def __init__(self, unit: "afcACE") -> None:
@@ -1160,6 +1162,12 @@ class AceDryerHeater:
 
     def check_busy(self, eventtime) -> bool:
         return False
+
+    def check_not_calibrating(self) -> None:
+        # Kalico's TURN_OFF_HEATERS (PRINT_END / idle_timeout) calls this on
+        # every registered heater before set_temp(0). Real heaters raise when
+        # PID-calibrating; the ACE dryer never does, so this is a no-op.
+        return
 
     def get_status(self, eventtime=None):
         return {"temperature": round(self.temperature, 1), "target": self.target}
