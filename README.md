@@ -189,7 +189,7 @@ LANE=lane1`, …). With two or more, `UNIT=ACE_1` / `ACE_2` is required.
 | Command | What it does |
 |---|---|
 | `AFC_ACE_STATUS` | Print the ACE's raw status. |
-| `AFC_ACE_DRYER_START [TEMP=45] [DURATION=240]` | Run the ACE's dryer (°C, minutes). It also shows as a heater in the UI. |
+| `AFC_ACE_DRYER_START [TEMP=45] [DURATION=240]` | Run the ACE's dryer (°C, minutes). In Mainsail it is the `ace_dryer_<unit>` row on Temperatures: a target starts the default duration, and 0 stops it. |
 | `AFC_ACE_DRYER_STOP` | Stop the dryer. |
 | `AFC_ACE_RESET LANE=lane1` | Clear a stuck lane: if the head sensor sees filament it heats, cuts and pulls it out of the gears, then the ACE retracts it and parks it. |
 | `AFC_ACE_STOP LANE=lane1` | Stop all ACE motion on a lane. |
@@ -237,9 +237,10 @@ measuring the runout path's bowden length.
 | `feed_speed` / `retract_speed` | `50` / `75` | mm/s |
 | `heartbeat_s` | `0.8` | idle `get_status` interval for stock ACE USB/motion watchdogs; `0` = off (OpenCubic no-watchdog CFW) |
 | `hub_clear_mm` | `110` runout / `65` toolhead | how far behind the sensor an unloaded lane parks |
-| `sensor_approach_mm` / `sensor_approach_speed` | `30` / `15` | toolhead path: slow final approach to the sensor |
+| `sensor_approach_mm` / `sensor_approach_speed` | `30` / `15` | toolhead path: slow final approach to the sensor. The hybrid config uses `50` |
 | `sync_load_mm` | `8` toolhead | how much the ACE pushes together with the extruder when threading the gears |
 | `purge_park_cmd` | `_AFC_ACE_PURGE_SPOT` | where loads extrude: COSMOS's purge spot, off the tray's v-slot |
+| `supports_cold_unload` | `True` | idle unload cuts and retracts with the nozzle cold; a print, or the cutter off, still heats |
 | `dryer_temp` / `dryer_duration` | `45` / `240` | dryer defaults, °C / minutes |
 | `optional` | `False` | a missing unit is reported instead of failing startup |
 | `monitor_only` | `False` | status, RFID and dryer only, no filament motion |

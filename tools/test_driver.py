@@ -418,6 +418,29 @@ def reset(sensor_lit):
 
 assert reset(True) == ["capture", "heat", ("E", -2), "cut", ("E", -32), "restore", "ace retract"], reset(True)
 assert reset(False) == ["ace retract"]
+
+# Cold unload: the melt zone is solid, so the pre-cut pull is skipped and
+# the cut is what frees the filament. A hot nozzle keeps the pull.
+def clear(temp):
+    calls = []
+    ace = object.__new__(AFC_ACE.afcACE)
+    ace.afc = types.SimpleNamespace(
+        move_e_pos=lambda dist, *a, **k: calls.append(("E", dist)),
+        do_tool_cut_tip_form=lambda lane, ext, gcmd=None: calls.append("cut"))
+    heater = types.SimpleNamespace(smoothed_temp=temp, min_extrude_temp=170.0)
+    ext = types.SimpleNamespace(
+        tool_unload_speed=15, tool_stn_unload=32, tool_end_state=False,
+        tool_sensor_after_extruder=0, get_heater=lambda: heater)
+    lane = types.SimpleNamespace(
+        disable_buffer=lambda: None, sync_to_extruder=lambda **k: None,
+        select_lane=lambda **k: None, unsync_to_extruder=lambda **k: None,
+        tool_max_unload_attempts=2, short_move_dis=10)
+    ok, msg = ace._clear_toolhead(lane, ext)
+    assert ok and msg == ""
+    return calls
+
+assert clear(40.0) == ["cut", ("E", -32)], clear(40.0)
+assert clear(210.0) == [("E", -2), "cut", ("E", -32)], clear(210.0)
 # units: auto, ACE Pro: the startup count sees a unit that is off USB for
 # its ~0.5 s watchdog gap at the first look, and stays within 1.5 s
 def count(visible):
@@ -536,4 +559,111 @@ def lost_reply(statuses):
 idle = {"status": "ready", "slots": [{"status": "ready"}]}
 assert lost_reply([None, None, idle]) == (True, 2)
 assert lost_reply([]) == (False, 1)
+print("ok")
+
+
+# Bowden calibration times one continuous feed. A chunked feed would report
+# the end of the 200 mm chunk that was running when the sensor tripped.
+def measure(trip_at, speed=50.0, cap=1200.0, already=False):
+    ace = object.__new__(AFC_ACE.afcACE)
+    ace._slot_map = {"lane1": 0}
+    ace._operation_active = False
+    ace._last_fed_mm = 0.0
+    clock = [0.0]
+    ace.reactor = types.SimpleNamespace(
+        monotonic=lambda: clock[0],
+        pause=lambda until: clock.__setitem__(0, max(clock[0], until)))
+    state = {"fed": already, "moving": False}
+    ace._motion_rpc = lambda *a, **k: (state.__setitem__("moving", True), {"ok": True})[1]
+    ace._get_status = lambda strict=False: {
+        "status": "busy" if state["moving"] else "ready",
+        "slots": [{"status": state.get("slot", "shifting" if state["moving"] else "ready")}]}
+    ace._slot_info = lambda slot, status: (status.get("slots") or [{}])[0]
+    ace._motion_active = lambda slot, status: status.get("status") == "busy"
+    def halt(slot, method):
+        state["moving"] = False
+        return True, ""
+    ace._halt = halt
+    ace._stop_motion = lambda slot, method: {"ok": True}
+    lane = types.SimpleNamespace(name="lane1")
+    def sensor():
+        # Stay "busy" for the first 0.4 s, then "feeding", so a timer that
+        # starts on busy reports a longer distance than the feed.
+        if state["moving"] and clock[0] + 1e-6 >= 0.5:
+            state["slot"] = "feeding"
+        if state.get("slot") == "feeding" and clock[0] + 1e-6 >= trip_at:
+            state["fed"] = True
+        return state["fed"]
+    return ace._measure_to_sensor(lane, sensor, cap, speed)
+
+# Feeding starts at 0.5 s. A trip at 15.5 s, at 50 mm/s, is 750 mm.
+# A timer that starts while the slot is still shifting reports more.
+assert measure(15.5) == (True, "", 750.0), measure(15.5)
+assert measure(0.0, already=True) == (True, "", 0.0)
+print("ok")
+
+
+# Insert staging must wait for an unload to finish parking, not only for
+# the hub sensor to clear. Unload stops at the sensor, then retracts
+# hub_clear_mm; feeding the next lane during that park jams the merger.
+def stage_wait(hub_at_start, busy_at_start, events):
+    ace = object.__new__(AFC_ACE.afcACE)
+    ace.name, ace.monitor_only = "ACE_1", False
+    ace._operation_active = busy_at_start
+    logs = []
+    ace.logger = types.SimpleNamespace(info=logs.append, error=print)
+    ace.afc = types.SimpleNamespace(
+        function=types.SimpleNamespace(in_print=lambda: False))
+    clock = [0.0]
+    hub = [hub_at_start]
+    pauses = [0]
+    script = list(events)
+
+    def pause(until):
+        clock[0] = until
+        pauses[0] += 1
+        if script and pauses[0] >= script[0][0]:
+            _, hub_now, busy_now = script.pop(0)
+            hub[0] = hub_now
+            ace._operation_active = busy_now
+
+    ace.reactor = types.SimpleNamespace(monotonic=lambda: clock[0], pause=pause)
+    ace.lanes = {"lane1": types.SimpleNamespace(tool_loaded=False, prep_state=True)}
+    ok = ace._wait_hub_clear("lane1", lambda: hub[0])
+    return ok, pauses[0], logs
+
+
+# Hub already empty and ACE idle: stage immediately.
+assert stage_wait(False, False, [])[0:2] == (True, 0)
+# Sensor clears while unload is still parking: keep waiting until idle.
+ok, pauses, logs = stage_wait(True, False, [
+    (2, False, True),    # hub sensor clear, unload still retracting
+    (5, False, False),   # park finished
+])
+assert ok and pauses == 5, (ok, pauses, logs)
+assert any("hub empty" in m and "feeding lane1" in m for m in logs), logs
+assert not any("feeding lane1" in m for m in logs[:-1]), logs
+# Insert while the unload park is already running, hub already dark.
+ok, pauses, logs = stage_wait(False, True, [(3, False, False)])
+assert ok and pauses == 3, (ok, pauses, logs)
+assert any("still moving" in m for m in logs), logs
+# Spool pulled while waiting cancels the stage.
+def stage_pulled():
+    ace = object.__new__(AFC_ACE.afcACE)
+    ace.name, ace.monitor_only, ace._operation_active = "ACE_1", False, True
+    ace.logger = types.SimpleNamespace(info=lambda m: None, error=print)
+    ace.afc = types.SimpleNamespace(
+        function=types.SimpleNamespace(in_print=lambda: False))
+    clock = [0.0]
+    lane = types.SimpleNamespace(tool_loaded=False, prep_state=True)
+
+    def pause(until):
+        clock[0] = until
+        lane.prep_state = False
+
+    ace.reactor = types.SimpleNamespace(monotonic=lambda: clock[0], pause=pause)
+    ace.lanes = {"lane1": lane}
+    return ace._wait_hub_clear("lane1", lambda: False)
+
+assert stage_pulled() is False
 print("ok")

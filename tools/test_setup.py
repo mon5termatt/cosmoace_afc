@@ -124,6 +124,7 @@ class FakeUnit:
         self.afc = self.printer.load_object(config, "AFC")
         for key in ("screen_mac", "hub", "extruder", "buffer"):
             setattr(self, key, config.get(key, None))
+        self.supports_cold_unload = config.getboolean("supports_cold_unload", False)
         self.lanes = {}
 
 
@@ -213,6 +214,7 @@ def main():
     for u in (a1, a2):  # the toolhead path's head values reach both units
         assert (u.protocol, u.hub, u.extruder, u.hub_clear_mm, u.sync_load_mm, u.purge_park_cmd) == \
             ("ace1", "ACE_1", "extruder", 65.0, 8.0, "_AFC_ACE_PURGE_SPOT"), vars(u)
+        assert u.supports_cold_unload is True
     assert sorted(lanes) == [f"lane{n}" for n in range(1, 9)], sorted(lanes)
     for n in range(1, 9):
         lane = lanes[f"lane{n}"]

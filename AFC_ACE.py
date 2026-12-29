@@ -1131,9 +1131,9 @@ class _BypassRunoutGcode:
 class AceDryerHeater:
     """Duck-typed Klipper heater for the ACE's firmware dryer.
 
-    Registered with the heaters registry so SET_HEATER_TEMPERATURE (what UIs
-    send — grumpyscreen's AFC panel, fluidd) starts drying. Temperature and
-    target are synced from the ACE status poll.
+    Registered as `heater_generic ace_dryer_<unit>` so Mainsail's Temperatures
+    panel treats it as a heater and shows a target. SET_HEATER_TEMPERATURE
+    starts drying. Temperature and target are synced from the ACE status poll.
 
     A drying run is a timed firmware cycle, not a hotend: it must not be
     stopped by TURN_OFF_HEATERS, which idle_timeout fires 10 minutes after
@@ -1270,23 +1270,34 @@ class afcACE(afcUnit):
 
         # Expose the firmware dryer as a heater (+ humidity sensor) so UIs
         # control it with SET_HEATER_TEMPERATURE and see live values.
+        # Mainsail only draws a target for names starting with heater_, and
+        # only lists objects that are also in available_sensors. Moonraker's
+        # temperature store uses that same sensor list. The short name is what
+        # Mainsail and Kalico put in HEATER=.
         self.dryer_heater = AceDryerHeater(self)
         self.humidity_sensor = AceHumiditySensor()
-        dryer_name = f"ace_dryer_{self.name}"
+        dryer_short = f"ace_dryer_{self.name}"
+        dryer_name = f"heater_generic {dryer_short}"
         hum_name = f"ace_humidity_{self.name}"
         pheaters = self.printer.load_object(config, "heaters")
-        pheaters.heaters[dryer_name] = self.dryer_heater
+        pheaters.heaters[dryer_short] = self.dryer_heater
         pheaters.available_heaters.append(dryer_name)
+        pheaters.available_sensors.append(dryer_name)
         pheaters.available_sensors.append(hum_name)
         self.printer.add_object(dryer_name, self.dryer_heater)
         self.printer.add_object(hum_name, self.humidity_sensor)
+        self.dryer_object_name = dryer_name
+        # configfile rebuilds settings at the end of config load, so publish
+        # the limits once the printer is ready.
+        self.printer.register_event_handler(
+            "klippy:ready", self._publish_dryer_limits)
         # Mainline Klipper routes SET_HEATER_TEMPERATURE through
         # heaters.lookup_heater (the dict insert above covers it); Kalico
         # instead registers it as a per-heater mux command, so register ours —
         # on mainline the global command already exists and this raises.
         try:
             self.gcode.register_mux_command(
-                'SET_HEATER_TEMPERATURE', "HEATER", dryer_name,
+                'SET_HEATER_TEMPERATURE', "HEATER", dryer_short,
                 self._cmd_SET_DRYER_TEMPERATURE,
                 desc=f"Set {self.name} ACE dryer temperature")
         except error:
@@ -1791,8 +1802,8 @@ class afcACE(afcUnit):
             if ok:
                 self.logger.warning(
                     f"{self.name}: reached the toolhead sensor at full speed: the "
-                    "tip was further along than the park, or dist_hub is longer "
-                    "than the real path")
+                    "tip was further along than the park, or the hub-to-toolhead "
+                    "length is longer than the real path")
             if msg != NOT_REACHED:
                 return ok, msg
         if sensor_fn():
@@ -2395,19 +2406,44 @@ class afcACE(afcUnit):
         self.reactor.register_callback(
             lambda eventtime: self._stage_behind_hub(lane_name))
 
-    def _wait_hub_clear(self, lane_name: str, hub_fn: Callable[[], bool]) -> bool:
-        """After preload: only return True when the hub is empty.
-
-        If another tip already occupies the merger there is no room to feed
-        this lane to the hub — do not attempt load-to-hub until it clears.
-        Yields the reactor so status/UI stay live; aborts if the spool leaves,
-        a print starts, or this lane becomes tool-loaded.
-        """
-        if not hub_fn():
+    def _ace_path_busy(self) -> bool:
+        """True while this ACE, or a sibling feeding the same merger, is
+        mid-move. Unload holds this for the whole retract, including the
+        park after the hub sensor clears."""
+        if self._operation_active:
             return True
-        self.logger.info(
-            f"{self.name}: {lane_name} hub occupied after preload — not "
-            "feeding to hub until it clears (no space in the merger)")
+        printer = getattr(self, "printer", None)
+        lookup = getattr(printer, "lookup_object", None)
+        if not callable(lookup):
+            return False
+        for number in range(1, 9):
+            unit = lookup(f"AFC_ACE ACE_{number}", None)
+            if unit is None or unit is self:
+                continue
+            if getattr(unit, "_operation_active", False):
+                return True
+        return False
+
+    def _wait_hub_clear(self, lane_name: str, hub_fn: Callable[[], bool]) -> bool:
+        """After preload: return True only when the hub is empty and idle.
+
+        A lit hub means another tip is in the merger, so this lane must not
+        feed. A hub that just went dark is not enough either: unload stops
+        at the sensor and still parks hub_clear_mm behind it. Feeding then
+        meets that tip in the merger. Yields the reactor so status/UI stay
+        live; aborts if the spool leaves, a print starts, or this lane
+        becomes tool-loaded.
+        """
+        if not hub_fn() and not self._ace_path_busy():
+            return True
+        if hub_fn():
+            self.logger.info(
+                f"{self.name}: {lane_name} hub occupied after preload — not "
+                "feeding to hub until it clears (no space in the merger)")
+        else:
+            self.logger.info(
+                f"{self.name}: {lane_name} hub empty but the ACE is still "
+                "moving — not feeding to hub until that move finishes")
         next_log = self.reactor.monotonic() + HUB_CLEAR_LOG_S
         while True:
             self.reactor.pause(self.reactor.monotonic() + 0.25)
@@ -2427,23 +2463,28 @@ class afcACE(afcUnit):
                     return False
             except Exception:
                 pass
-            if not hub_fn():
+            if not hub_fn() and not self._ace_path_busy():
                 self.logger.info(
                     f"{self.name}: hub empty — feeding {lane_name} to hub")
                 return True
             now = self.reactor.monotonic()
             if now >= next_log:
-                self.logger.info(
-                    f"{self.name}: {lane_name} hub still occupied — still not "
-                    "feeding to hub")
+                if hub_fn():
+                    self.logger.info(
+                        f"{self.name}: {lane_name} hub still occupied — still "
+                        "not feeding to hub")
+                else:
+                    self.logger.info(
+                        f"{self.name}: {lane_name} still waiting for the ACE "
+                        "move to finish — not feeding to hub")
                 next_log = now + HUB_CLEAR_LOG_S
 
     def _stage_behind_hub(self, lane_name: str) -> None:
-        """After preload: if hub empty, feed-assist to hub then park behind.
+        """After preload: if hub empty and idle, feed-assist to hub then park.
 
-        NFC seek leaves tip offset unknown. Hub empty → load to hub, retract
-        hub_clear_mm. Hub occupied (other tip through the merger) → do not
-        attempt that feed; wait until empty, then do it.
+        NFC seek leaves tip offset unknown. Hub empty and no ACE move running
+        → load to hub, retract hub_clear_mm. Hub occupied, or an unload still
+        parking behind the sensor → wait, then do it.
         """
         try:
             lane = self.lanes.get(lane_name)
@@ -2463,16 +2504,21 @@ class afcACE(afcUnit):
             status = self._get_status()
             if status is not None and self._motion_active(slot, status):
                 self._wait_motion_idle(slot, PRELOAD_WAIT_S, settle=0.0)
-            if not self._wait_hub_clear(lane_name, hub_fn):
-                return
-            lane = self.lanes.get(lane_name)
-            if lane is None or lane.tool_loaded or self.monitor_only:
-                return
-            try:
-                if self.afc.function.in_print():
+            while True:
+                if not self._wait_hub_clear(lane_name, hub_fn):
                     return
-            except Exception:
-                pass
+                lane = self.lanes.get(lane_name)
+                if lane is None or lane.tool_loaded or self.monitor_only:
+                    return
+                try:
+                    if self.afc.function.in_print():
+                        return
+                except Exception:
+                    pass
+                # Unload can clear the sensor and still be parking, and a
+                # load can start in the gap after the wait returns.
+                if not hub_fn() and not self._ace_path_busy():
+                    break
             self.logger.info(
                 f"{self.name}: staging {lane_name} to hub, then "
                 f"{self.hub_clear_mm:.0f}mm behind")
@@ -2937,16 +2983,38 @@ class afcACE(afcUnit):
 
     # ── unload ──────────────────────────────────────────────────────
 
+    def _nozzle_molten(self, cur_extruder: AFCExtruder) -> bool:
+        """Whether the nozzle is hot enough that filament in the melt zone
+        can move. A cold unload leaves it solid, so the pre-cut pull is
+        skipped; the cut is what frees the filament. Unknown heater state
+        keeps the heated-path pull."""
+        get_heater = getattr(cur_extruder, "get_heater", None)
+        if not callable(get_heater):
+            return True
+        heater = get_heater()
+        min_temp = getattr(heater, "min_extrude_temp", None)
+        temp = getattr(heater, "smoothed_temp", None)
+        if temp is None:
+            temp = getattr(heater, "last_temp", None)
+        if min_temp is None or temp is None:
+            return True
+        return float(temp) >= float(min_temp)
+
     def _clear_toolhead(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
                         gcmd: Any = None) -> Tuple[bool, str]:
         """Get the filament out of the toolhead so the ACE can retract it:
         cut, then the extruder pulls it out of the gears. Never retract a
         lane from the toolhead without this: an uncut filament is held in
-        the hotend and the ACE only winds against it. The nozzle must be hot
-        (the caller heats). Used by the unload and by every recovery."""
+        the hotend and the ACE only winds against it. A heated unload pulls
+        2 mm first so the tip does not ooze; a cold unload skips that pull
+        because the melt zone is solid, and the cut frees the filament.
+        Used by the unload and by every recovery."""
         gcmd = self._gcmd(gcmd)
-        self.afc.move_e_pos(-2, cur_extruder.tool_unload_speed, "Quick Pull",
-                            wait_tool=False)
+        # Quick pull only while the nozzle can move the melt. AFC's own
+        # unload skips this on a cold unload for the same reason.
+        if self._nozzle_molten(cur_extruder):
+            self.afc.move_e_pos(-2, cur_extruder.tool_unload_speed, "Quick Pull",
+                                wait_tool=False)
         cur_lane.disable_buffer()
         cur_lane.sync_to_extruder(gcmd=gcmd)
         cur_lane.select_lane(gcmd=gcmd)
@@ -3282,7 +3350,10 @@ class afcACE(afcUnit):
         """Feed until sensor_fn; return (ok, msg, mm_commanded).
 
         Starts with a short chunk and extends (same as load) so _last_fed_mm
-        is the full trip, not a single oversized command.
+        is the full trip, not a single oversized command. The millimetres are
+        the commanded chunk total, which rounds a trip up to the chunk that
+        was running. Hub staging only logs that figure. Bowden calibration
+        uses _measure_to_sensor instead.
         """
         slot = self._slot_map[lane.name]
         self._operation_active = True
@@ -3291,6 +3362,70 @@ class afcACE(afcUnit):
             ok, msg = self._feed_until(
                 slot, sensor_fn, chunk, speed, extend=True, budget=cap)
             return ok, msg, float(getattr(self, "_last_fed_mm", 0.0))
+        finally:
+            self._operation_active = False
+
+    def _measure_to_sensor(self, lane: AFCLane, sensor_fn: Callable[[], bool],
+                           cap: float, speed: float) -> Tuple[bool, str, float]:
+        """One continuous feed, stopped at the sensor. Distance is the motion
+        time times the commanded speed, rounded down to whole mm.
+
+        A chunked feed can only say which chunk was running when the sensor
+        tripped, so it reports that chunk's end. On this printer that saved
+        800 mm for a shorter hub-to-toolhead run, and the next load hit the
+        toolhead sensor during the fast part of the approach.
+        """
+        slot = self._slot_map[lane.name]
+        self._operation_active = True
+        self._last_fed_mm = 0.0
+        try:
+            if sensor_fn():
+                return True, "", 0.0
+            speed = max(float(speed), 1.0)
+            cap = max(float(cap), 1.0)
+            res = self._motion_rpc(
+                slot, "feed_filament",
+                {"index": slot, "length": int(cap), "speed": int(speed)},
+                done_fn=sensor_fn)
+            if not res.get("ok"):
+                return False, f"feed_filament failed: {res.get('error')}", 0.0
+            started = None
+            deadline = self.reactor.monotonic() + cap / speed + 60.0
+            while self.reactor.monotonic() < deadline:
+                if sensor_fn():
+                    tripped = self.reactor.monotonic()
+                    ok, msg = self._halt(slot, "stop_feed_filament")
+                    if not ok:
+                        return False, msg, 0.0
+                    self.reactor.pause(self.reactor.monotonic() + 0.2)
+                    if not sensor_fn():
+                        return False, "sensor lost after feed stop", 0.0
+                    if started is None:
+                        return False, "sensor tripped before the ACE feed started", 0.0
+                    mm = float(int(max(0.0, (tripped - started) * speed)))
+                    if mm > cap:
+                        mm = float(int(cap))
+                    self._last_fed_mm = mm
+                    return True, "", mm
+                status = self._get_status(strict=True)
+                now = self.reactor.monotonic()
+                if started is None:
+                    # "busy" and "shifting" come before the feeder turns.
+                    # Timing from those adds the spin-up to the distance.
+                    slot_state = str(self._slot_info(slot, status).get("status", "")
+                                     ).lower() if status is not None else ""
+                    if slot_state == "feeding":
+                        started = now
+                elif (status is not None
+                      and not self._motion_active(slot, status)
+                      and now >= started + SPIN_UP_S):
+                    self._stop_motion(slot, "stop_feed_filament")
+                    return False, (f"sensor did not trigger within {cap:.0f}mm "
+                                   "— check the filament path"), 0.0
+                self.reactor.pause(self.reactor.monotonic() + 0.05)
+            self._stop_motion(slot, "stop_feed_filament")
+            return False, (f"sensor did not trigger within {cap:.0f}mm "
+                           "— check the filament path"), 0.0
         finally:
             self._operation_active = False
 
@@ -3322,7 +3457,15 @@ class afcACE(afcUnit):
         self.logger.info(
             f"{self.name}: feed {lane.name} to hub (cap {cap:.0f}mm)"
             + (f", then retract {clear:.0f}mm" if park else ", leave at hub"))
-        ok, msg, mm = self._calib_feed_to(lane, hub_fn, cap, self.feed_speed)
+        # Same feed-assist home a load uses. A feed_filament stop coasts less
+        # past the hub, so a bowden measured from that stop is longer than the
+        # load's hub-to-toolhead run and the load hits the toolhead sensor
+        # during the fast approach.
+        self._operation_active = True
+        try:
+            ok, msg = self._home_hub(slot, hub_fn, cap)
+        finally:
+            self._operation_active = False
         if not ok:
             raise gcmd.error(f"Hub feed failed: {msg}")
         if park and clear > 0:
@@ -3338,7 +3481,7 @@ class afcACE(afcUnit):
                     f"Hub still triggered after {clear:.0f}mm retract — "
                     "raise CLEAR= or free the path")
         self.logger.info(
-            f"{lane.name}: at hub after ~{mm:.0f}mm commanded"
+            f"{lane.name}: at hub"
             + (f", parked {clear:.0f}mm behind hub" if park and clear > 0
                else " (still at hub)")
             + ". dist_hub not updated (NFC seek makes tip-offset mm unreliable; "
@@ -3365,7 +3508,7 @@ class afcACE(afcUnit):
         speed = gcmd.get_float("SPEED", float(self.feed_speed), minval=5.0)
         self.logger.info(f"{self.name}: calibrating bowden for {lane.name} "
                          f"(cap {cap:.0f}mm @ {speed:.0f}mm/s)...")
-        ok, msg, mm = self._calib_feed_to(lane, tool_fn, cap, speed)
+        ok, msg, mm = self._measure_to_sensor(lane, tool_fn, cap, speed)
         if not ok:
             raise gcmd.error(f"Bowden calibration failed: {msg}")
         if lane.hub_obj is not None:
@@ -3442,6 +3585,18 @@ class afcACE(afcUnit):
                 # The unit answered before, so the dryer may well still be
                 # running: worth saying, but not a fault to fail a print on.
                 self.logger.warning(f"{self.name} dryer stop failed: {res.get('error')}")
+
+    def _publish_dryer_limits(self) -> None:
+        # Mainsail reads max_temp from configfile settings and treats a missing
+        # value as 0, which rejects every target. This heater has no config
+        # section, so publish the firmware limits under the object name.
+        configfile = self.printer.lookup_object("configfile", None)
+        settings = getattr(configfile, "status_settings", None)
+        if isinstance(settings, dict):
+            settings[self.dryer_object_name.lower()] = {
+                "min_temp": 0,
+                "max_temp": DRYER_MAX_C,
+            }
 
     def _cmd_SET_DRYER_TEMPERATURE(self, gcmd: GCodeCommand) -> None:
         self.set_dryer(int(gcmd.get_float("TARGET", 0.0)))
