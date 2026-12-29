@@ -9,6 +9,10 @@ filament sync and the AFC panels in Mainsail, Fluidd and grumpyscreen.
 > **Work in progress.** Not part of AFC. See [Status](#status) for what has
 > run on real hardware. Watch your first loads.
 
+> **BETA branch.** This branch holds the CC1 tangle hub path. It is
+> theoretical and has not been run on hardware. Do not treat it as a tested
+> install. The other filament paths are the ones that have been used.
+
 > **Hybrid path.** This tree adds an optional frame 4-in-1 path: ACE tubes
 > merge at the frame, the stock frame sensor is the hub, and one bowden runs
 > to a toolhead pre-gear sensor. On insert, and again when a runout pauses
@@ -177,6 +181,9 @@ AFC_ACE_CALIBRATE_PATH LANE=lane1
 
 ### Tangle hub path (CC1 CANVAS head)
 
+**BETA only.** This path lives on the `BETA` branch because the wiring and
+config are untested. Do not use it from another branch.
+
 Same filament motion as the hybrid path. The stock frame detector is moved
 onto the multiplexer tangle arm and stays on the Filament Sensor header
 (`PC0`). A second filament sensor after the merge is the hub switch. The
@@ -254,7 +261,7 @@ install again after updating.
 | CC1, runout sensor path | works |
 | CC1, toolhead sensor path | works |
 | CC1, hybrid (frame 4-in-1 + toolhead sensor) | experimental |
-| CC1, tangle hub (frame multiplexer + toolhead sensor) | experimental |
+| CC1, tangle hub (frame multiplexer + toolhead sensor) | BETA branch, untested |
 | CC2, both paths | not run on hardware yet |
 | Bypass, panel | works |
 | ACE 2 Pro | tested only against a simulated unit, see [`docs/ACE2_PROTOCOL.md`](docs/ACE2_PROTOCOL.md) |
