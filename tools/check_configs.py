@@ -1,7 +1,7 @@
-"""Resolve each entry config (cc1-/cc2- x runout/toolhead/hybrid) the way
-COSMOS's Kalico reads it from the addon clone: includes relative to the
-including file (absolute ones as-is), a repeated section merges key by key,
-[!section] deletes.
+"""Resolve each entry config (cc1-/cc2- x runout/toolhead/hybrid, plus
+cc1-hybrid-tangle) the way COSMOS's Kalico reads it from the addon clone:
+includes relative to the including file (absolute ones as-is), a repeated
+section merges key by key, [!section] deletes.
 
   python tools/check_configs.py <cosmos checkout>
 
@@ -53,6 +53,8 @@ def resolve(cosmos, machine, sensor):
         readonly["canvas-toolhead.cfg"] = os.path.join(files, "centauri-carbon-1/canvas-toolhead.cfg")
     # stock sections the overrides apply to / delete
     out = {"filament_switch_sensor filament_sensor": {"switch_pin": "STOCK"}, "extruder": {}}
+    if machine == "cc1":
+        out["temperature_fan mainboard"] = {"pin": "PG16", "tachometer_pin": "PG6"}
     if machine == "cc2":
         out["canvas_filament_sensor"] = {}
         out["filament_motion_sensor filament_motion"] = {}
@@ -63,53 +65,66 @@ def resolve(cosmos, machine, sensor):
 def main():
     cosmos = sys.argv[1]
     pins = {"cc1": "!hotend:PB2", "cc2": "!hotend:PB1"}
-    for machine in pins:
-        for sensor in ("runout", "toolhead", "hybrid"):
-            c = resolve(cosmos, machine, sensor)
-            ext, hub, unit = c["AFC_extruder extruder"], c["AFC_hub ACE_1"], c["AFC_ACE"]
-            print(f"{machine} {sensor}: tool_stn={ext.get('tool_stn')} "
-                  f"pin={ext.get('pin_tool_start')} bowden={hub.get('afc_bowden_length')} "
-                  f"hub_sensor={unit.get('hub_sensor_name')} park={unit.get('hub_clear_mm')} "
-                  f"dist_hub={unit.get('dist_hub')} "
-                  f"KICK={c.get('gcode_macro KICK', {})} "
-                  f"park_pre_load={c['AFC'].get('park_pre_load')}")
-            assert c["AFC"]["park_pre_load"] == "False"
-            # Loads extrude at COSMOS's PURGE spot (Y265), not MOVE_TO_TRAY's
-            # v-slot line (Y264)
-            assert unit["purge_park_cmd"] == "_AFC_ACE_PURGE_SPOT", unit.get("purge_park_cmd")
-            assert "gcode_macro _AFC_ACE_PURGE_SPOT" in c
-            # Purge, kick and wipe are COSMOS's own: nothing of ours, only the
-            # CANVAS head's KICK end position from COSMOS's canvas-toolhead.cfg
-            assert "gcode_macro PURGE" not in c and "gcode" not in c.get("gcode_macro KICK", {})
-            kick_expected = (
-                {"variable_end_kick_x": "181"}
-                if (machine, sensor) in (("cc1", "toolhead"), ("cc1", "hybrid"))
-                else {})
-            assert c.get("gcode_macro KICK", {}) == kick_expected
-            if sensor == "runout":
-                assert c["filament_switch_sensor filament_sensor"]["switch_pin"] == "STOCK"
-                assert unit["hub_sensor_name"] == "filament_sensor"
-                assert "pin_tool_start" not in ext
-            elif sensor == "toolhead":
-                assert ext["pin_tool_start"] == pins[machine]
-                assert "filament_switch_sensor filament_sensor" not in c
-                assert "hub_sensor_name" not in unit
-                if machine == "cc1":
-                    assert c["extruder"].get("pulldown_resistor") == "100000"
-                else:
-                    assert "filament_motion_sensor filament_motion" not in c
-                    assert "canvas_filament_sensor" not in c
+    paths = [(machine, sensor) for machine in pins
+             for sensor in ("runout", "toolhead", "hybrid")]
+    paths.append(("cc1", "hybrid-tangle"))
+    for machine, sensor in paths:
+        c = resolve(cosmos, machine, sensor)
+        ext, hub, unit = c["AFC_extruder extruder"], c["AFC_hub ACE_1"], c["AFC_ACE"]
+        print(f"{machine} {sensor}: tool_stn={ext.get('tool_stn')} "
+              f"pin={ext.get('pin_tool_start')} bowden={hub.get('afc_bowden_length')} "
+              f"hub_sensor={unit.get('hub_sensor_name')} park={unit.get('hub_clear_mm')} "
+              f"dist_hub={unit.get('dist_hub')} "
+              f"KICK={c.get('gcode_macro KICK', {})} "
+              f"park_pre_load={c['AFC'].get('park_pre_load')}")
+        assert c["AFC"]["park_pre_load"] == "False"
+        # Loads extrude at COSMOS's PURGE spot (Y265), not MOVE_TO_TRAY's
+        # v-slot line (Y264)
+        assert unit["purge_park_cmd"] == "_AFC_ACE_PURGE_SPOT", unit.get("purge_park_cmd")
+        assert "gcode_macro _AFC_ACE_PURGE_SPOT" in c
+        # Purge, kick and wipe are COSMOS's own: nothing of ours, only the
+        # CANVAS head's KICK end position from COSMOS's canvas-toolhead.cfg
+        assert "gcode_macro PURGE" not in c and "gcode" not in c.get("gcode_macro KICK", {})
+        kick_expected = (
+            {"variable_end_kick_x": "181"}
+            if (machine, sensor) in (
+                ("cc1", "toolhead"), ("cc1", "hybrid"), ("cc1", "hybrid-tangle"))
+            else {})
+        assert c.get("gcode_macro KICK", {}) == kick_expected
+        if sensor == "runout":
+            assert c["filament_switch_sensor filament_sensor"]["switch_pin"] == "STOCK"
+            assert unit["hub_sensor_name"] == "filament_sensor"
+            assert "pin_tool_start" not in ext
+        elif sensor == "toolhead":
+            assert ext["pin_tool_start"] == pins[machine]
+            assert "filament_switch_sensor filament_sensor" not in c
+            assert "hub_sensor_name" not in unit
+            if machine == "cc1":
+                assert c["extruder"].get("pulldown_resistor") == "100000"
             else:
-                # hybrid: real AFC hub pin + toolhead pin; stock filament_sensor gone
-                assert "hub_sensor_name" not in unit
-                assert "filament_switch_sensor filament_sensor" not in c
-                assert ext["pin_tool_start"] == pins[machine]
-                assert hub.get("afc_bowden_length") == "700"
-                assert unit.get("dist_hub") == "1200"
+                assert "filament_motion_sensor filament_motion" not in c
+                assert "canvas_filament_sensor" not in c
+        else:
+            # hybrid: real AFC hub pin + toolhead pin; stock filament_sensor gone
+            assert "hub_sensor_name" not in unit
+            assert "filament_switch_sensor filament_sensor" not in c
+            assert ext["pin_tool_start"] == pins[machine]
+            assert hub.get("afc_bowden_length") == "800"
+            assert unit.get("dist_hub") == "1200"
+            if sensor == "hybrid-tangle":
+                assert machine == "cc1"
+                assert hub.get("switch_pin") == "PG6"
+                assert c["gcode_button hub_tangle_detection"]["pin"] == "PC0"
+                fan = c["temperature_fan mainboard"]
+                assert fan.get("pin") == "PG16"
+                assert "tachometer_pin" not in fan
+                assert c["extruder"].get("pulldown_resistor") == "100000"
+            else:
                 assert hub.get("switch_pin") == (
                     "PC0" if machine == "cc1" else "filament_sensor:filament")
                 if machine == "cc1":
                     assert c["extruder"].get("pulldown_resistor") == "100000"
+                    assert c["temperature_fan mainboard"]["tachometer_pin"] == "PG6"
                 else:
                     assert "filament_motion_sensor filament_motion" not in c
                     assert "canvas_filament_sensor" not in c

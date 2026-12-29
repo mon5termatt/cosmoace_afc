@@ -9,6 +9,15 @@ filament sync and the AFC panels in Mainsail, Fluidd and grumpyscreen.
 > **Work in progress.** Not part of AFC. See [Status](#status) for what has
 > run on real hardware. Watch your first loads.
 
+> **Hybrid path.** This tree adds an optional frame 4-in-1 path: ACE tubes
+> merge at the frame, the stock frame sensor is the hub, and one bowden runs
+> to a toolhead pre-gear sensor. On insert, and again when a runout pauses
+> the print, the lane is fed to the hub and parked behind it. Staging waits
+> until the hub and toolhead are clear and the ACE is idle. See
+> [Hybrid path](#hybrid-path-frame-4-in-1-no-toolhead-hub). Experimental on
+> CC1; not run on a CC2 yet. I dont own a CC2.
+> also not run on a ACE2 Pro yet. I also don't own a ACE2 Pro.
+
 ## What you need
 
 - A Centauri Carbon 1 or 2 on COSMOS from October 2026 or newer (it needs
@@ -34,6 +43,10 @@ filament sync and the AFC panels in Mainsail, Fluidd and grumpyscreen.
     already has the sensor.
   - **Hybrid path (optional):** frame 4-in-1 merge + stock frame sensor, then
     one bowden to a toolhead pre-gear sensor (no 4-port hub on the head).
+  - **Tangle hub path (optional, CC1 CANVAS head):** same hybrid motion, with
+    the stock optical detector reused as the multiplexer tangle switch and a
+    second filament sensor as the hub. See
+    [Tangle hub path](#tangle-hub-path-cc1-canvas-head).
 
 ## Setup
 
@@ -52,6 +65,8 @@ filament sync and the AFC panels in Mainsail, Fluidd and grumpyscreen.
    |---|---|---|---|
    | CC1 | `[include ../plugins/AFC_ACE/config/cc1-runout.cfg]` | `[include ../plugins/AFC_ACE/config/cc1-toolhead.cfg]` | `[include ../plugins/AFC_ACE/config/cc1-hybrid.cfg]` |
    | CC2 | `[include ../plugins/AFC_ACE/config/cc2-runout.cfg]` | `[include ../plugins/AFC_ACE/config/cc2-toolhead.cfg]` | `[include ../plugins/AFC_ACE/config/cc2-hybrid.cfg]` |
+
+   CC1 CANVAS head with the tangle hub: `[include ../plugins/AFC_ACE/config/cc1-hybrid-tangle.cfg]` instead of the hybrid include.
 
 3. **Set your values** in `printer.cfg`, below that include: usually just
    `[AFC_ACE]` with `ace:` and `dist_hub:` (next section).
@@ -147,7 +162,7 @@ removed. This is not the CANVAS 4-port toolhead hub.
 | Setting | Shipped | Set it to | Why |
 |---|---|---|---|
 | `[AFC_ACE]` `dist_hub` | `1200` | measured slot → hub (or leave generous) | Cap; hub sensor stops the feed |
-| `[AFC_hub ACE_1]` `afc_bowden_length` | `700` placeholder | measured hub → toolhead sensor | Primary tune for the single bowden |
+| `[AFC_hub ACE_1]` `afc_bowden_length` | `800` placeholder | measured hub → toolhead sensor | Primary tune for the single bowden |
 
 Stage to hub / measure bowden (not printing, both sensors clear):
 
@@ -159,6 +174,28 @@ AFC_ACE_CALIBRATE_PATH LANE=lane1
 `CALIBRATE_HUB` only homes and parks — keep `dist_hub` as a generous cap.
 `CALIBRATE_PATH` (or `CALIBRATE_HUB PARK=0` then `CALIBRATE_BOWDEN`) measures
 `afc_bowden_length`. Hub-only / toolhead-only refuse the wrong command.
+
+### Tangle hub path (CC1 CANVAS head)
+
+Same filament motion as the hybrid path. The stock frame detector is moved
+onto the multiplexer tangle arm and stays on the Filament Sensor header
+(`PC0`). A second filament sensor after the merge is the hub switch. The
+CANVAS toolhead sensor (`hotend:PB2`) is still the load and runout sensor.
+Z home stays on `PG8`.
+
+| Signal | Pin | Where |
+|---|---|---|
+| Tangle | `PC0` | Filament Sensor header, stock optical detector |
+| Hub filament | `PG6` | Mainboard fan tach; fan still runs, RPM is unavailable |
+| Toolhead filament | `hotend:PB2` | CANVAS head, unchanged |
+
+The fan header has no 5V. Power the hub filament sensor from the Filament
+Sensor header 5V and GND, and run only its signal to `PG6`. A sensor that
+drives the signal high when filament is present uses `switch_pin: PG6`. A
+switch that closes to GND needs `switch_pin: ^!PG6` in `printer.cfg`.
+
+Tune `dist_hub` and `afc_bowden_length` the same way as the hybrid path.
+A tangle while printing pauses. Experimental; not run on hardware yet.
 
 ### Only if needed
 
@@ -197,8 +234,8 @@ LANE=lane1`, …). With two or more, `UNIT=ACE_1` / `ACE_2` is required.
 | `AFC_ACE_BYPASS ENABLE=1` / `ENABLE=0` | Print from a spool fed straight into the printer, not through the ACE. Also the `AFC_ACE_BYPASS_ON` / `_OFF` macros. |
 | `AFC_ACE_PANEL ACTION=INSTALL` / `REMOVE` | Add or remove the optional ACE Pro panel in Mainsail. |
 | `AFC_ACE_CALIBRATE_HUB LANE=lane1` | Feed to hub, retract `CLEAR` (default `hub_clear_mm`). Does not set `dist_hub` (ACE preload is random). `PARK=0` leaves tip at hub. |
-| `AFC_ACE_CALIBRATE_BOWDEN LANE=lane1` | Feed hub→toolhead; report `afc_bowden_length` (hybrid only; tip at hub). |
-| `AFC_ACE_CALIBRATE_PATH LANE=lane1` | Hub (no park) → bowden → park behind hub (hybrid only). |
+| `AFC_ACE_CALIBRATE_BOWDEN LANE=lane1` | Feed hub→toolhead; report `afc_bowden_length` (hybrid and tangle hub; tip at hub). |
+| `AFC_ACE_CALIBRATE_PATH LANE=lane1` | Hub (no park) → bowden → park behind hub (hybrid and tangle hub). |
 
 **Bypass:** turning it on unloads the loaded lane and gives the path sensor its
 runout pause back. Feed your spool through the sensor to the extruder, heat
@@ -217,6 +254,7 @@ install again after updating.
 | CC1, runout sensor path | works |
 | CC1, toolhead sensor path | works |
 | CC1, hybrid (frame 4-in-1 + toolhead sensor) | experimental |
+| CC1, tangle hub (frame multiplexer + toolhead sensor) | experimental |
 | CC2, both paths | not run on hardware yet |
 | Bypass, panel | works |
 | ACE 2 Pro | tested only against a simulated unit, see [`docs/ACE2_PROTOCOL.md`](docs/ACE2_PROTOCOL.md) |
@@ -232,13 +270,13 @@ measuring the runout path's bowden length.
 |---|---|---|
 | `ace` | `pro` | `pro` = ACE Pro, `2pro` = ACE 2 Pro |
 | `units` | `auto` | how many ACEs: counted at startup, or a number |
-| `dist_hub` | `1200` runout/hybrid / `500`–`1000` toolhead | tube length for every lane; `[AFC_lane laneN]` overrides one |
+| `dist_hub` | `1200` runout/hybrid/tangle hub / `500`–`1000` toolhead | tube length for every lane; `[AFC_lane laneN]` overrides one |
 | `serial` | `auto` | USB device (ACE Pro: the first unit's; ACE 2 Pro: the bus) |
 | `unit_index` | `0`, `1`, ... | per unit: which ACE, in USB order (ACE 2: by hardware ID) |
 | `feed_speed` / `retract_speed` | `50` / `75` | mm/s |
 | `heartbeat_s` | `0.8` | idle `get_status` interval for stock ACE USB/motion watchdogs; `0` = off (OpenCubic no-watchdog CFW) |
 | `hub_clear_mm` | `110` runout / `65` toolhead | how far behind the sensor an unloaded lane parks |
-| `sensor_approach_mm` / `sensor_approach_speed` | `30` / `15` | toolhead path: slow final approach to the sensor. The hybrid config uses `50` |
+| `sensor_approach_mm` / `sensor_approach_speed` | `30` / `15` | toolhead path: slow final approach to the sensor. The hybrid and tangle hub configs use `50` |
 | `sync_load_mm` | `8` toolhead | how much the ACE pushes together with the extruder when threading the gears |
 | `purge_park_cmd` | `_AFC_ACE_PURGE_SPOT` | where loads extrude: COSMOS's purge spot, off the tray's v-slot |
 | `supports_cold_unload` | `True` | idle unload cuts and retracts with the nozzle cold; a print, or the cutter off, still heats |
