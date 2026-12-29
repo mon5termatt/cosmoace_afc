@@ -493,6 +493,7 @@ def reload(paused, booked_in=False):
         name="lane1", hub_obj=None, extruder_obj=extruder, tool_loaded=True, runout_lane=None,
         get_toolhead_pre_sensor_state=lambda: False, handle_load_runout=lambda t, state: None)
     # last_prep is False so empty debounce does not hold the first empty frame.
+    ace.lanes = {"lane1": lane}
     ace._sync_lane("lane1", lane, 0, {"slots": [{"status": "empty"}]}, 0.0)
     assert ace._reload_lane == ("lane1" if paused else None)
     lane.tool_loaded = False
@@ -666,4 +667,163 @@ def stage_pulled():
     return ace._wait_hub_clear("lane1", lambda: False)
 
 assert stage_pulled() is False
+
+# Active printing holds staging. A pause does not: that is the runout window.
+def stage_while(printing, paused):
+    ace = object.__new__(AFC_ACE.afcACE)
+    ace.name, ace.monitor_only, ace._operation_active = "ACE_1", False, False
+    ace.logger = types.SimpleNamespace(info=lambda m: None, error=print)
+    ace.afc = types.SimpleNamespace(function=types.SimpleNamespace(
+        is_printing=lambda: printing, is_paused=lambda: paused,
+        in_print=lambda: printing or paused))
+    clock = [0.0]
+    state = {"printing": printing}
+
+    def pause(until):
+        clock[0] = until
+        state["printing"] = False
+
+    ace.afc.function.is_printing = lambda: state["printing"]
+    ace.reactor = types.SimpleNamespace(monotonic=lambda: clock[0], pause=pause)
+    ace.lanes = {"lane1": types.SimpleNamespace(
+        tool_loaded=False, prep_state=True, extruder_obj=None)}
+    return ace._wait_hub_clear("lane1", lambda: False)
+
+assert stage_while(True, False) is True
+assert stage_while(False, True) is True
+print("ok")
+
+
+# Runout reload waits until the new spool is parked behind the hub.
+def reload_after_stage():
+    ace = object.__new__(AFC_ACE.afcACE)
+    ace.name, ace.monitor_only = "ACE_1", False
+    ace._reload_after_stage = "lane1"
+    ace._unstaged, ace._tip_unknown, ace._stage_pending = {"lane1"}, set(), set()
+    ace.hub_sensor_name = "filament_sensor"
+    ace.logger = types.SimpleNamespace(error=lambda m: None, info=lambda m: None)
+    ace.afc = types.SimpleNamespace(
+        function=types.SimpleNamespace(is_paused=lambda: True))
+    ace.printer = types.SimpleNamespace(lookup_object=lambda n, default=None: None)
+    lane = types.SimpleNamespace(
+        name="lane1", prep_state=True, tool_loaded=False, loaded_to_hub=False,
+        hub_obj=types.SimpleNamespace(is_virtual_pin=lambda: True))
+    ace.lanes = {"lane1": lane}
+    ran = []
+    ace._reload = lambda name: ran.append(name)
+    ace._reload_staged_lane("lane1")
+    blocked = list(ran)
+    ace._mark_parked(lane)
+    ace._reload_after_stage = "lane1"
+    ace._reload_staged_lane("lane1")
+    return blocked, ran
+
+assert reload_after_stage() == ([], ["lane1"])
+print("ok")
+
+
+# Every ACE move takes the path lock. A forward LANE_MOVE stops at the hub,
+# and a load refuses to start while that lock is held or another tip is unknown.
+def lane_jog(distance, hub_lit=False, busy=False, unknown=None):
+    calls = []
+    ace = object.__new__(AFC_ACE.afcACE)
+    ace.name, ace.monitor_only = "ACE_1", False
+    ace._operation_active = busy
+    ace._tip_unknown = set(unknown or ())
+    ace.hub_sensor_name = "filament_sensor"
+    ace.toolhead_sensor_name = None
+    ace.sensor_approach_speed, ace.feed_speed, ace.retract_speed = 15, 50, 75
+    ace.hub_clear_mm = 80
+    ace.logger = types.SimpleNamespace(error=lambda m: calls.append(("err", m)),
+                                       info=lambda m: None)
+    hub = [hub_lit]
+    ace.printer = types.SimpleNamespace(
+        lookup_object=lambda n, default=None: (
+            Sensor(hub[0]) if n == "filament_switch_sensor filament_sensor" else default))
+    lane = types.SimpleNamespace(
+        name="lane1", loaded_to_hub=True,
+        hub_obj=types.SimpleNamespace(is_virtual_pin=lambda: True),
+        extruder_obj=types.SimpleNamespace(tool_start=None))
+    ace._slot_map = {"lane1": 0}
+    ace.lanes = {"lane1": lane}
+    ace._retract_cap = lambda cur: 2000.0
+
+    def feed_until(slot, fn, length, speed, extend=True):
+        calls.append(("feed", length, speed, ace._operation_active))
+        if fn is not None and length >= 400:
+            hub[0] = True
+            return True, ""
+        return False, AFC_ACE.NOT_REACHED
+
+    def retract(slot, length, speed):
+        calls.append(("retract", length, ace._operation_active))
+        hub[0] = False
+        return True, ""
+
+    ace._feed_until = feed_until
+    ace._retract = retract
+    ace.lane_move(lane, distance, None)
+    return calls, lane.loaded_to_hub, ace._operation_active
+
+
+# Short forward jog stops short of the hub and holds the lock while moving.
+calls, ready, busy = lane_jog(50)
+assert calls == [("feed", 50, 15, True)] and ready and not busy, (calls, ready, busy)
+# A long forward jog stops when the hub trips, and the tip is no longer parked.
+calls, ready, busy = lane_jog(500)
+assert calls[0] == ("feed", 500, 15, True) and not ready and not busy, (calls, ready)
+# Hub already lit: do not feed further into the bowden.
+calls, ready, busy = lane_jog(50, hub_lit=True)
+assert calls and calls[0][0] == "err" and not busy, calls
+# Busy path refuses the jog.
+calls, ready, busy = lane_jog(50, busy=True)
+assert calls and calls[0][0] == "err", calls
+# Another lane's unknown tip refuses a forward jog, not a retract.
+calls, ready, busy = lane_jog(50, unknown={"lane3"})
+assert calls and calls[0][0] == "err", calls
+calls, ready, busy = lane_jog(-40, unknown={"lane3"})
+assert calls == [("retract", 40, True)] and not busy, calls
+print("ok")
+
+
+def load_refused(busy=False, unknown=None):
+    ace = object.__new__(AFC_ACE.afcACE)
+    ace.name, ace.monitor_only = "ACE_1", False
+    ace._operation_active = busy
+    ace._tip_unknown = set(unknown or ())
+    ace._early_feed = None
+    ace.logger = types.SimpleNamespace(error=lambda m: None, info=lambda m: None)
+    ace.printer = types.SimpleNamespace(lookup_object=lambda n: None)
+    lane = types.SimpleNamespace(name="lane1")
+    ext = types.SimpleNamespace()
+    return ace.unit_load_lane(lane, ext)
+
+
+assert load_refused(busy=True) is False
+assert load_refused(unknown={"lane3"}) is False
+print("ok")
+
+
+# A failed stage retracts the lane. If that retract cannot clear the hub,
+# the tip stays unknown and the lane is not loadable.
+def recover(retract_ok, hub_after):
+    ace = object.__new__(AFC_ACE.afcACE)
+    ace.name, ace.monitor_only = "ACE_1", False
+    ace.hub_sensor_name = "filament_sensor"
+    ace.logger = types.SimpleNamespace(error=lambda m: None, info=lambda m: None)
+    hub = [True]
+    ace.printer = types.SimpleNamespace(
+        lookup_object=lambda n, default=None: (
+            Sensor(hub[0]) if n == "filament_switch_sensor filament_sensor" else default))
+    ace._retract_clear_of_sensors = lambda lane, slot: (
+        (hub.__setitem__(0, hub_after), (retract_ok, "" if retract_ok else "stuck"))[1])
+    lane = types.SimpleNamespace(
+        name="lane1", loaded_to_hub=True,
+        hub_obj=types.SimpleNamespace(is_virtual_pin=lambda: True))
+    ok = ace._recover_unknown_tip(lane, 0, "stage failed")
+    return ok, lane.loaded_to_hub, set(ace._tip_unknown), ace._lane_loadable("lane1", True)
+
+
+assert recover(True, False) == (True, True, set(), True)
+assert recover(False, True) == (False, False, {"lane1"}, False)
 print("ok")

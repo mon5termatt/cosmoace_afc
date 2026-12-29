@@ -192,6 +192,7 @@ LANE=lane1`, …). With two or more, `UNIT=ACE_1` / `ACE_2` is required.
 | `AFC_ACE_DRYER_START [TEMP=45] [DURATION=240]` | Run the ACE's dryer (°C, minutes). In Mainsail it is the `ace_dryer_<unit>` row on Temperatures: a target starts the default duration, and 0 stops it. |
 | `AFC_ACE_DRYER_STOP` | Stop the dryer. |
 | `AFC_ACE_RESET LANE=lane1` | Clear a stuck lane: if the head sensor sees filament it heats, cuts and pulls it out of the gears, then the ACE retracts it and parks it. |
+| `LANE_MOVE LANE=lane1 DISTANCE=50` | Jog one lane. A forward move stops at the hub when the path has a hub sensor, otherwise at the toolhead sensor. Refused while another ACE move is running. |
 | `AFC_ACE_STOP LANE=lane1` | Stop all ACE motion on a lane. |
 | `AFC_ACE_BYPASS ENABLE=1` / `ENABLE=0` | Print from a spool fed straight into the printer, not through the ACE. Also the `AFC_ACE_BYPASS_ON` / `_OFF` macros. |
 | `AFC_ACE_PANEL ACTION=INSTALL` / `REMOVE` | Add or remove the optional ACE Pro panel in Mainsail. |

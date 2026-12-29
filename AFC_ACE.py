@@ -35,7 +35,7 @@ import threading
 import time
 import traceback
 from configparser import Error as error
-from typing import Any, Callable, Dict, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
@@ -1326,8 +1326,21 @@ class afcACE(afcUnit):
         # Lane whose runout paused the print (no runout lane): a new spool in
         # it is loaded and purged, and the user only presses resume
         self._reload_lane: Optional[str] = None
+        # Reload lane waiting for staging to park it before TOOL_LOAD
+        self._reload_after_stage: Optional[str] = None
+        self._stage_running: set = set()
         # Spool-insert staging (feed to hub, park behind) in flight
         self._stage_pending: set = set()
+        # Inserted (or seen at startup) and not yet parked behind the hub.
+        # These stay Prep until staging finishes, so TOOL_LOAD cannot treat
+        # an unknown tip as ready.
+        self._unstaged: set = set()
+        # Staging skipped because a print was running. Restaged when it ends.
+        self._stage_deferred: set = set()
+        # A failed feed left this tip somewhere in the tube with the hub
+        # clear. Other lanes must not feed until this one is retracted.
+        self._tip_unknown: set = set()
+        self._was_printing = False
         # Slot that should have print-time feed assist, and the transport
         # generation it was armed on (re-armed after a USB reset)
         self._assist_slot: Optional[int] = None
@@ -1557,13 +1570,24 @@ class afcACE(afcUnit):
 
     # ── ACE motion primitives ───────────────────────────────────────
 
-    def _motion_blocked(self, what: str) -> bool:
+    def _motion_blocked(self, what: str, forward: bool = True) -> bool:
         if self.monitor_only:
             self.logger.error(
                 f"{self.name} is monitor_only — refusing {what}. Remove "
                 "monitor_only from its config once its filament path feeds "
                 "this printer.")
             return True
+        if self._ace_path_busy():
+            self.logger.error(
+                f"{self.name}: refusing {what} — the filament path is busy")
+            return True
+        if forward:
+            stuck = self._unknown_tip()
+            if stuck is not None:
+                self.logger.error(
+                    f"{self.name}: refusing {what} — {stuck} tip position is "
+                    "unknown after a failed feed. Retract that lane clear first")
+                return True
         return False
 
     def _motion_rpc(self, slot: int, method: str, params: Dict[str, Any],
@@ -2007,10 +2031,10 @@ class afcACE(afcUnit):
     def _toolhead_sensor_fn(self, lane: AFCLane) -> Optional[Callable[[], bool]]:
         """Pre-gear toolhead sensor reader: AFC's pin_tool_start when
         configured, else the named existing sensor, else None."""
-        extruder = lane.extruder_obj
+        extruder = getattr(lane, "extruder_obj", None)
         if extruder is not None and extruder.tool_start and extruder.tool_start != "buffer":
             return lane.get_toolhead_pre_sensor_state
-        if self.toolhead_sensor_name:
+        if getattr(self, "toolhead_sensor_name", None):
             return self._named_sensor_fn(self.toolhead_sensor_name)
         return None
 
@@ -2237,6 +2261,7 @@ class afcACE(afcUnit):
                 self._log_once(f"sync:{lane_name}",
                                f"AFC_ACE {self.name}: syncing {lane_name} failed, "
                                f"continuing:\n{traceback.format_exc()}")
+        self._restage_after_print()
         return eventtime + 1.5
 
     def _mark_lanes_unloadable(self, reason: str = "") -> None:
@@ -2272,10 +2297,12 @@ class afcACE(afcUnit):
                 present = False
         lane.prep_state = present
         # Virtual-hub idiom (same as OpenAMS): loaded_to_hub is the latched
-        # "staged and loadable" flag TOOL_LOAD gates on, and a present spool is
-        # staged. A monitor_only unit refuses every motion command, so its
+        # "staged and loadable" flag TOOL_LOAD gates on. A present spool is
+        # loadable once its tip is parked. A hub-path insert stays Prep until
+        # staging finishes, and a failed feed stays unready until the tip is
+        # retracted. A monitor_only unit refuses every motion command, so its
         # lanes must not look loadable either.
-        lane.loaded_to_hub = present and not self.monitor_only
+        lane.loaded_to_hub = self._lane_loadable(lane_name, present)
         # Keep filament_status in step here too: the early poll loop can race
         # an unload that left prep∧loaded_to_hub while _load_state was False
         # (Prep / "detected but not loaded") until the next idle poll.
@@ -2290,6 +2317,10 @@ class afcACE(afcUnit):
         else:
             lane._load_state = bool(lane.tool_loaded)
         prev = self._last_prep.get(slot)
+        if prev is None and present and not lane.tool_loaded:
+            # First sight after startup: the tip may be anywhere the last
+            # session left it. Stage it once the hub is clear and idle.
+            self._schedule_stage_behind_hub(lane_name)
         if prev is not None and present != prev:
             if present:
                 self._tail_pending.discard(lane_name)
@@ -2316,7 +2347,12 @@ class afcACE(afcUnit):
                             # unload of a spent spool does, its remnant left
                             # for the load to push through
                             self._tail_unload(lane, slot)
-                        self._reload(lane_name)
+                        # Park the new spool behind the hub before TOOL_LOAD.
+                        # A pause is still "in a print", but the path is free
+                        # once the tail and the unload have finished.
+                        self._reload_after_stage = lane_name
+                        if lane_name not in self._path_set("_stage_pending"):
+                            self._reload_staged_lane(lane_name)
             elif lane.tool_loaded:
                 # Spool ran out while loaded: an ungripped tail now spans
                 # slot->nozzle, so an immediate swap could not retract it.
@@ -2367,6 +2403,10 @@ class afcACE(afcUnit):
                 self.logger.info(
                     f"{self.name}: {lane_name} tail passed the "
                     f"{checkpoint[0] if checkpoint else 'path'} — starting swap")
+                # The backup lane may have been inserted while this lane was
+                # printing, so it was never parked. Stage it before AFC loads it.
+                if lane.runout_lane:
+                    self._ensure_lane_staged(lane.runout_lane)
                 lane.handle_load_runout(eventtime, False)
                 # A runout that paused (no runout lane): a new spool in this
                 # lane is loaded (see _reload) while the pause lasts
@@ -2388,62 +2428,238 @@ class afcACE(afcUnit):
                                   "Load it by hand, then resume.")
         self.reactor.register_callback(run)
 
+    def _reload_staged_lane(self, lane_name: str) -> None:
+        """TOOL_LOAD the runout replacement once staging has parked it."""
+        if self._reload_after_stage != lane_name:
+            return
+        self._reload_after_stage = None
+        lane = self.lanes.get(lane_name)
+        if lane is None or not lane.prep_state or lane.tool_loaded:
+            return
+        try:
+            if not self.afc.function.is_paused():
+                return
+        except Exception:
+            return
+        if self._hub_sensor_fn(lane) is not None and not self._lane_loadable(lane_name, True):
+            self.logger.error(
+                f"{self.name}: not loading {lane_name} after runout — "
+                "staging did not park it behind the hub")
+            return
+        self._reload(lane_name)
+
+    def _print_holds_staging(self) -> bool:
+        """True while the printer is actively printing.
+
+        A runout pause is not active printing: the tail has cleared and the
+        replacement spool can be staged. Feeding another lane while the
+        current lane is still extruding would meet it in the merger.
+        """
+        try:
+            return bool(self.afc.function.is_printing())
+        except Exception:
+            pass
+        try:
+            return bool(self.afc.function.in_print()) and not bool(
+                self.afc.function.is_paused())
+        except Exception:
+            return False
+
+    def _stage_path_busy(self, lane: AFCLane, hub_fn: Callable[[], bool]) -> bool:
+        """True while this lane must not feed toward the hub."""
+        if hub_fn():
+            return True
+        tool_fn = self._toolhead_sensor_fn(lane)
+        if tool_fn is not None and tool_fn():
+            return True
+        if self._ace_path_busy() or self._print_holds_staging():
+            return True
+        return False
+
+    def _ensure_lane_staged(self, lane_name: str) -> bool:
+        """Park lane_name behind the hub before a runout swap loads it."""
+        lane = self.lanes.get(lane_name)
+        if lane is None or not lane.prep_state or self.monitor_only:
+            return False
+        if self._hub_sensor_fn(lane) is None:
+            return True
+        if (self._lane_loadable(lane_name, True)
+                and lane_name not in self._path_set("_stage_pending")
+                and lane_name not in self._path_set("_unstaged")):
+            return True
+        if lane_name not in self._path_set("_stage_running"):
+            self._path_set("_unstaged").add(lane_name)
+            lane.loaded_to_hub = False
+            self._path_set("_stage_pending").add(lane_name)
+            self._stage_behind_hub(lane_name)
+        else:
+            while lane_name in self._path_set("_stage_running"):
+                self.reactor.pause(self.reactor.monotonic() + 0.25)
+        return self._lane_loadable(lane_name, bool(lane.prep_state))
+
     def _schedule_stage_behind_hub(self, lane_name: str) -> None:
-        """Queue feed-to-hub + park on spool insert (off the status timer)."""
-        if lane_name in self._stage_pending or self.monitor_only:
+        """Queue feed-to-hub + park on spool insert (off the status timer).
+
+        The stage itself waits out an active print, an occupied hub or
+        toolhead, and any ACE move. A runout pause does not skip it.
+        """
+        if lane_name in self._path_set("_stage_pending") or self.monitor_only:
+            return
+        if lane_name in self._path_set("_stage_running"):
             return
         lane = self.lanes.get(lane_name)
         if lane is None or lane.tool_loaded:
             return
         if self._hub_sensor_fn(lane) is None:
             return
-        try:
-            if self.afc.function.in_print():
-                return
-        except Exception:
-            pass
-        self._stage_pending.add(lane_name)
+        self._path_set("_unstaged").add(lane_name)
+        lane.loaded_to_hub = False
+        self._path_set("_stage_pending").add(lane_name)
         self.reactor.register_callback(
             lambda eventtime: self._stage_behind_hub(lane_name))
+
+    def _ace_units(self) -> List[Any]:
+        """This ACE and any sibling feeding the same merger."""
+        units: List[Any] = [self]
+        printer = getattr(self, "printer", None)
+        lookup = getattr(printer, "lookup_object", None)
+        if not callable(lookup):
+            return units
+        for number in range(1, 9):
+            name = f"AFC_ACE ACE_{number}"
+            try:
+                unit = lookup(name, None)
+            except TypeError:
+                # Some test stubs only accept the object name.
+                unit = lookup(name)
+            if unit is None or unit is self or unit in units:
+                continue
+            # A lookup stub may hand back a sensor for every name.
+            if not hasattr(unit, "_operation_active") and not hasattr(unit, "lanes"):
+                continue
+            units.append(unit)
+        return units
 
     def _ace_path_busy(self) -> bool:
         """True while this ACE, or a sibling feeding the same merger, is
         mid-move. Unload holds this for the whole retract, including the
-        park after the hub sensor clears."""
-        if self._operation_active:
-            return True
-        printer = getattr(self, "printer", None)
-        lookup = getattr(printer, "lookup_object", None)
-        if not callable(lookup):
-            return False
-        for number in range(1, 9):
-            unit = lookup(f"AFC_ACE ACE_{number}", None)
-            if unit is None or unit is self:
-                continue
+        park after the hub sensor clears. LANE_MOVE holds it too."""
+        for unit in self._ace_units():
             if getattr(unit, "_operation_active", False):
                 return True
         return False
 
+    def _unknown_tip(self) -> Optional[str]:
+        """Lane whose tip was left in the tube by a failed feed, if any."""
+        for unit in self._ace_units():
+            tips = getattr(unit, "_tip_unknown", None) or ()
+            if tips:
+                return sorted(tips)[0]
+        return None
+
+    def _path_set(self, attr: str) -> set:
+        held = getattr(self, attr, None)
+        if held is None:
+            held = set()
+            setattr(self, attr, held)
+        return held
+
+    def _lane_loadable(self, lane_name: str, present: bool) -> bool:
+        if not present or self.monitor_only:
+            return False
+        if lane_name in self._path_set("_unstaged") or lane_name in self._path_set("_tip_unknown"):
+            return False
+        if lane_name in self._path_set("_stage_pending"):
+            return False
+        return True
+
+    def _mark_parked(self, lane: AFCLane) -> None:
+        name = lane.name
+        self._path_set("_unstaged").discard(name)
+        self._path_set("_tip_unknown").discard(name)
+        self._path_set("_stage_deferred").discard(name)
+        lane.loaded_to_hub = not self.monitor_only
+
+    def _mark_tip_unknown(self, lane: AFCLane) -> None:
+        self._path_set("_tip_unknown").add(lane.name)
+        self._path_set("_unstaged").add(lane.name)
+        lane.loaded_to_hub = False
+
+    def _recover_unknown_tip(self, lane: AFCLane, slot: int, why: str) -> bool:
+        """Pull a failed feed back behind the hub. True when the tip is parked."""
+        self.logger.error(f"{self.name}: {why}")
+        ok, msg = self._retract_clear_of_sensors(lane, slot)
+        hub_fn = self._hub_sensor_fn(lane)
+        if ok and (hub_fn is None or not hub_fn()):
+            self._mark_parked(lane)
+            self.logger.info(
+                f"{self.name}: {lane.name} retracted clear after a failed feed")
+            return True
+        self._mark_tip_unknown(lane)
+        self.logger.error(
+            f"{self.name}: {lane.name} tip is still in the path"
+            + (f" ({msg})" if msg else "")
+            + " — other lanes will not feed until it is retracted")
+        return False
+
+    def _restage_after_print(self) -> None:
+        """Park spools that were inserted while the printer was extruding.
+
+        A runout pause ends active printing, so those spools are staged then
+        rather than waiting for the print to finish.
+        """
+        printing = self._print_holds_staging()
+        was = getattr(self, "_was_printing", False)
+        self._was_printing = printing
+        if not was or printing:
+            return
+        deferred = list(getattr(self, "_stage_deferred", ()))
+        if hasattr(self, "_stage_deferred"):
+            self._stage_deferred.clear()
+        for lane_name in deferred:
+            lane = self.lanes.get(lane_name)
+            if lane is None or not lane.prep_state or lane.tool_loaded:
+                continue
+            self._schedule_stage_behind_hub(lane_name)
+        # A stage that started during the print is already waiting. Lanes
+        # inserted mid-print and left unstaged are queued here if that wait
+        # never started.
+        for lane_name, lane in self.lanes.items():
+            if lane_name not in self._slot_map or lane.tool_loaded or not lane.prep_state:
+                continue
+            if lane_name in self._path_set("_unstaged"):
+                self._schedule_stage_behind_hub(lane_name)
+
     def _wait_hub_clear(self, lane_name: str, hub_fn: Callable[[], bool]) -> bool:
-        """After preload: return True only when the hub is empty and idle.
+        """After preload: return True only when the path is clear and idle.
 
         A lit hub means another tip is in the merger, so this lane must not
         feed. A hub that just went dark is not enough either: unload stops
-        at the sensor and still parks hub_clear_mm behind it. Feeding then
-        meets that tip in the merger. Yields the reactor so status/UI stay
-        live; aborts if the spool leaves, a print starts, or this lane
-        becomes tool-loaded.
+        at the sensor and still parks hub_clear_mm behind it, and a runout
+        tail can still be in the bowden after the hub clears. Active printing
+        also holds the feed. A pause does not: that is when a runout
+        replacement is staged. Yields the reactor so status/UI stay live;
+        aborts if the spool leaves or this lane becomes tool-loaded.
         """
-        if not hub_fn() and not self._ace_path_busy():
+        lane = self.lanes.get(lane_name)
+        if lane is not None and not self._stage_path_busy(lane, hub_fn):
             return True
         if hub_fn():
             self.logger.info(
                 f"{self.name}: {lane_name} hub occupied after preload — not "
                 "feeding to hub until it clears (no space in the merger)")
-        else:
+        elif self._print_holds_staging():
+            self.logger.info(
+                f"{self.name}: {lane_name} waiting until printing pauses — "
+                "not feeding to hub")
+        elif self._ace_path_busy():
             self.logger.info(
                 f"{self.name}: {lane_name} hub empty but the ACE is still "
                 "moving — not feeding to hub until that move finishes")
+        else:
+            self.logger.info(
+                f"{self.name}: {lane_name} path not clear — not feeding to "
+                "hub until it is empty and idle")
         next_log = self.reactor.monotonic() + HUB_CLEAR_LOG_S
         while True:
             self.reactor.pause(self.reactor.monotonic() + 0.25)
@@ -2452,18 +2668,10 @@ class afcACE(afcUnit):
                 return False
             if not lane.prep_state:
                 self.logger.info(
-                    f"{self.name}: {lane_name} left while hub was occupied — "
-                    "canceling stage")
+                    f"{self.name}: {lane_name} left while the path was not "
+                    "clear — canceling stage")
                 return False
-            try:
-                if self.afc.function.in_print():
-                    self.logger.info(
-                        f"{self.name}: {lane_name} print started while hub "
-                        "occupied — deferring stage")
-                    return False
-            except Exception:
-                pass
-            if not hub_fn() and not self._ace_path_busy():
+            if not self._stage_path_busy(lane, hub_fn):
                 self.logger.info(
                     f"{self.name}: hub empty — feeding {lane_name} to hub")
                 return True
@@ -2473,10 +2681,18 @@ class afcACE(afcUnit):
                     self.logger.info(
                         f"{self.name}: {lane_name} hub still occupied — still "
                         "not feeding to hub")
-                else:
+                elif self._print_holds_staging():
+                    self.logger.info(
+                        f"{self.name}: {lane_name} still waiting for the print "
+                        "to pause — not feeding to hub")
+                elif self._ace_path_busy():
                     self.logger.info(
                         f"{self.name}: {lane_name} still waiting for the ACE "
                         "move to finish — not feeding to hub")
+                else:
+                    self.logger.info(
+                        f"{self.name}: {lane_name} still waiting for the path "
+                        "to clear — not feeding to hub")
                 next_log = now + HUB_CLEAR_LOG_S
 
     def _stage_behind_hub(self, lane_name: str) -> None:
@@ -2486,6 +2702,12 @@ class afcACE(afcUnit):
         → load to hub, retract hub_clear_mm. Hub occupied, or an unload still
         parking behind the sensor → wait, then do it.
         """
+        if lane_name in self._path_set("_stage_running"):
+            return
+        if lane_name not in self._path_set("_stage_pending"):
+            return
+        self._path_set("_stage_running").add(lane_name)
+        parked = False
         try:
             lane = self.lanes.get(lane_name)
             slot = self._slot_map.get(lane_name)
@@ -2494,12 +2716,7 @@ class afcACE(afcUnit):
             hub_fn = self._hub_sensor_fn(lane)
             if hub_fn is None:
                 return
-            try:
-                if self.afc.function.in_print():
-                    return
-            except Exception:
-                pass
-            # Preload / hub-clear wait: do not hold _operation_active (status
+            # Preload / path wait: do not hold _operation_active (status
             # sync must keep running, and we may wait a long time).
             status = self._get_status()
             if status is not None and self._motion_active(slot, status):
@@ -2510,15 +2727,17 @@ class afcACE(afcUnit):
                 lane = self.lanes.get(lane_name)
                 if lane is None or lane.tool_loaded or self.monitor_only:
                     return
-                try:
-                    if self.afc.function.in_print():
-                        return
-                except Exception:
-                    pass
-                # Unload can clear the sensor and still be parking, and a
-                # load can start in the gap after the wait returns.
-                if not hub_fn() and not self._ace_path_busy():
+                # Unload can clear the sensor and still be parking, a load
+                # can start in the gap, and a runout tail can still occupy
+                # the toolhead after the hub goes dark.
+                if not self._stage_path_busy(lane, hub_fn):
                     break
+            stuck = self._unknown_tip()
+            if stuck is not None and stuck != lane_name:
+                self.logger.error(
+                    f"{self.name}: not staging {lane_name} — {stuck} tip "
+                    "position is unknown after a failed feed")
+                return
             self.logger.info(
                 f"{self.name}: staging {lane_name} to hub, then "
                 f"{self.hub_clear_mm:.0f}mm behind")
@@ -2527,27 +2746,35 @@ class afcACE(afcUnit):
                 _bowden, dist_hub = self._path_lengths(lane)
                 ok, msg = self._home_hub(slot, hub_fn, dist_hub)
                 if not ok:
-                    self.logger.error(
-                        f"{self.name}: stage {lane_name} to hub failed: {msg}")
+                    self._recover_unknown_tip(
+                        lane, slot,
+                        f"stage {lane_name} to hub failed: {msg}")
                     return
                 if self.hub_clear_mm > 0:
                     ok, msg = self._retract(
                         slot, self.hub_clear_mm, self.retract_speed)
                     if not ok:
-                        self.logger.error(
-                            f"{self.name}: park {lane_name} behind hub failed: {msg}")
+                        self._recover_unknown_tip(
+                            lane, slot,
+                            f"park {lane_name} behind hub failed: {msg}")
                         return
                     if hub_fn():
-                        self.logger.warning(
-                            f"{self.name}: {lane_name} hub still triggered after "
+                        self._recover_unknown_tip(
+                            lane, slot,
+                            f"{lane_name} hub still triggered after "
                             f"{self.hub_clear_mm:.0f}mm retract")
                         return
+                self._mark_parked(lane)
+                parked = True
                 self.logger.info(
                     f"{self.name}: {lane_name} parked behind hub")
             finally:
                 self._operation_active = False
         finally:
-            self._stage_pending.discard(lane_name)
+            self._path_set("_stage_running").discard(lane_name)
+            self._path_set("_stage_pending").discard(lane_name)
+            if parked:
+                self._reload_staged_lane(lane_name)
 
     def _apply_rfid(self, lane: AFCLane, info: Dict[str, Any], force: bool = False) -> None:
         """Apply a slot's RFID data (material type, color) to its lane.
@@ -2614,45 +2841,72 @@ class afcACE(afcUnit):
 
     def lane_move(self, cur_lane: AFCLane, distance: float, speed_mode: SpeedMode) -> None:
         """LANE_MOVE support: positive feeds toward the toolhead, negative
-        retracts toward the spool, firmware-driven. A forward move never runs
-        into the toolhead sensor: it is refused while the sensor shows
-        filament, and otherwise stops at the sensor, at the approach speed,
-        since the gears sit just past it."""
-        if self._motion_blocked("LANE_MOVE"):
+        retracts toward the spool, firmware-driven. A forward move stops at
+        the first path sensor: the hub when the path has one, otherwise the
+        toolhead sensor. It is refused while that sensor already shows
+        filament, so a hub lane cannot be pushed on into the bowden and a
+        toolhead lane cannot be fed into the gears."""
+        forward = distance >= 0
+        if self._motion_blocked("LANE_MOVE", forward=forward):
             return
         slot = self._slot_map.get(cur_lane.name)
         if slot is None:
             return
+        hub_fn = self._hub_sensor_fn(cur_lane)
         tool_fn = self._toolhead_sensor_fn(cur_lane)
-        if distance >= 0 and tool_fn is not None:
-            if tool_fn():
-                self.logger.error(f"LANE_MOVE refused: the toolhead sensor already shows "
-                                  f"filament, {cur_lane.name} would feed into the gears")
-                return
-            ok, msg = self._feed_until(slot, tool_fn, distance, self.sensor_approach_speed,
-                                       extend=False)
-            if msg == NOT_REACHED:
-                ok, msg = True, ""
-            elif ok:
-                self.logger.info(f"LANE_MOVE {cur_lane.name} stopped at the toolhead sensor")
-        elif distance >= 0:
-            ok, msg = self._feed_until(slot, None, distance, self.feed_speed)
-        else:
+        stop_fn = hub_fn if hub_fn is not None else tool_fn
+        stop_name = "hub" if hub_fn is not None else "toolhead"
+        if forward and stop_fn is not None and stop_fn():
+            self.logger.error(
+                f"LANE_MOVE refused: the {stop_name} sensor already shows "
+                f"filament, {cur_lane.name} would feed past it")
+            return
+        if not forward:
             # An unwind past the slot runs the filament out of the ACE
             cap = self._retract_cap(cur_lane)
             if -distance > cap:
                 self.logger.error(f"LANE_MOVE refused: {-distance:.0f}mm retract is over the "
                                   f"{cap:.0f}mm unload cap for {cur_lane.name}")
                 return
-            ok, msg = self._retract(slot, -distance, self.retract_speed)
-        if not ok:
-            self.logger.error(f"ACE lane_move failed for {cur_lane.name}: {msg}")
+        self._operation_active = True
+        try:
+            if forward and stop_fn is not None:
+                ok, msg = self._feed_until(
+                    slot, stop_fn, distance, self.sensor_approach_speed,
+                    extend=False)
+                if msg == NOT_REACHED:
+                    ok, msg = True, ""
+                elif ok:
+                    self.logger.info(
+                        f"LANE_MOVE {cur_lane.name} stopped at the {stop_name} sensor")
+                    # The tip is now at the sensor, not parked behind it.
+                    self._path_set("_unstaged").add(cur_lane.name)
+                    cur_lane.loaded_to_hub = False
+            elif forward:
+                ok, msg = self._feed_until(slot, None, distance, self.feed_speed)
+            else:
+                ok, msg = self._retract(slot, -distance, self.retract_speed)
+                path_clear = (hub_fn is None or not hub_fn()) and (
+                    hub_fn is not None or tool_fn is None or not tool_fn())
+                if ok and path_clear and cur_lane.name in self._path_set("_tip_unknown"):
+                    # Hub path: a clear hub means this tip is behind the
+                    # merger. Toolhead-only: a clear toolhead sensor is the
+                    # same checkpoint.
+                    self._mark_parked(cur_lane)
+            if not ok:
+                self.logger.error(f"ACE lane_move failed for {cur_lane.name}: {msg}")
+                if forward:
+                    self._recover_unknown_tip(
+                        cur_lane, slot,
+                        f"LANE_MOVE {cur_lane.name} failed: {msg}")
+        finally:
+            self._operation_active = False
 
     def reset_lane(self, cur_lane: AFCLane) -> bool:
         """AFC_ACE_RESET and eject: retract a lane from wherever it is until
         the path sensor clears, then park it behind the merger. Never a full
         unwind: past the slot the ACE runs the filament out of the unit."""
-        if self._motion_blocked("lane reset"):
+        if self._motion_blocked("lane reset", forward=False):
             return False
         slot = self._slot_map.get(cur_lane.name)
         if slot is None:
@@ -2684,7 +2938,10 @@ class afcACE(afcUnit):
             ok, msg = self._retract_clear_of_sensors(cur_lane, slot)
             if not ok:
                 self.logger.error(f"ACE reset failed for {cur_lane.name}: {msg}")
+                self._mark_tip_unknown(cur_lane)
                 return False
+            self._path_set("_tip_unknown").discard(cur_lane.name)
+            self._path_set("_unstaged").discard(cur_lane.name)
             cur_lane.loaded_to_hub = False
             cur_lane._load_state = False
         finally:
@@ -2740,7 +2997,7 @@ class afcACE(afcUnit):
         # load waits for the heat-up.
         if (lane.status == AFCLaneState.TOOL_LOADING
                 and self.afc.current_loading == lane.name
-                and not self._operation_active
+                and not self._ace_path_busy()
                 and lane.extruder_obj is not None
                 and not self._tail_in_bowden(lane)):
             self._park(lane.extruder_obj)
@@ -2813,10 +3070,13 @@ class afcACE(afcUnit):
                     if ok:
                         ok, msg = self._retract_clear_of_sensors(cur_lane, slot)
                     if ok:
+                        self._path_set("_tip_unknown").discard(cur_lane.name)
+                        self._path_set("_unstaged").discard(cur_lane.name)
                         cur_lane.loaded_to_hub = False
                         cur_lane._load_state = False
                     else:
                         self.logger.error(f"ACE post-failure retract: {msg}")
+                        self._mark_tip_unknown(cur_lane)
                 self.afc.error.handle_lane_failure(
                     cur_lane, f"ACE load failed for {cur_lane.name}",
                     pause=self.afc.function.in_print(), gcmd=gcmd)
@@ -2875,7 +3135,7 @@ class afcACE(afcUnit):
                                    bowden + cur_extruder.tool_stn):
                 return False
             self._set_tail_in_bowden(cur_lane, False)
-            cur_lane.loaded_to_hub = True
+            self._mark_parked(cur_lane)
             cur_lane._load_state = True
             self.afc.afcDeltaTime.log_with_time("Tail pushed through, new filament at nozzle")
             self._assist_after_load(slot)
@@ -2935,7 +3195,7 @@ class afcACE(afcUnit):
             if not ok:
                 self.logger.error(f"ACE blind feed failed: {msg}")
                 return False
-        cur_lane.loaded_to_hub = True
+        self._mark_parked(cur_lane)
         cur_lane._load_state = True  # filament now occupies the hub path
         if load_to_gears:
             return True
@@ -3099,7 +3359,7 @@ class afcACE(afcUnit):
             # the next TOOL_LOAD. Real hub pin: Ready = prep ∧ loaded_to_hub
             # (hub.state is the pin). Virtual hub: _load_state drives hub.state,
             # so leave it False while the tip is clear of the merger.
-            cur_lane.loaded_to_hub = True
+            self._mark_parked(cur_lane)
             hub = cur_lane.hub_obj
             if hub is not None and not hub.is_virtual_pin():
                 cur_lane._load_state = True
@@ -3247,8 +3507,11 @@ class afcACE(afcUnit):
         else:
             present = self._slot_present(slot, status)
             cur_lane.prep_state = present
-            # Same rule as _sync_lane: a monitor_only unit never looks loadable
-            cur_lane.loaded_to_hub = present and not self.monitor_only
+            # Same rule as _sync_lane: a monitor_only unit never looks loadable,
+            # and a hub-path spool is not ready until it is parked behind the hub.
+            if present and not cur_lane.tool_loaded:
+                self._schedule_stage_behind_hub(cur_lane.name)
+            cur_lane.loaded_to_hub = self._lane_loadable(cur_lane.name, present)
             hub = cur_lane.hub_obj
             physical_hub = hub is not None and not hub.is_virtual_pin()
             hub_fn = self._hub_sensor_fn(cur_lane)
@@ -3272,7 +3535,9 @@ class afcACE(afcUnit):
                 self._publish_lane(cur_lane)
                 self.lane_loaded(cur_lane, gcmd=gcmd)
                 cur_lane.status = AFCLaneState.LOADED
-                msg += "<span class=success--text>SPOOL READY</span>"
+                msg += ("<span class=success--text>SPOOL READY</span>"
+                        if cur_lane.loaded_to_hub or cur_lane.tool_loaded
+                        else "<span class=success--text>SPOOL PRESENT</span>")
                 if (cur_lane.tool_loaded
                         and cur_lane.extruder_obj.lane_loaded == cur_lane.name):
                     cur_lane.sync_to_extruder(gcmd=gcmd)
@@ -3343,6 +3608,10 @@ class afcACE(afcUnit):
         lane = self.lanes.get(gcmd.get("LANE"))
         if lane is None or lane.name not in self._slot_map:
             raise gcmd.error(f"Unknown lane {gcmd.get('LANE')} on {self.name}")
+        if self._motion_blocked("calibration"):
+            raise gcmd.error(
+                f"{self.name} cannot calibrate while the filament path is busy "
+                "or a tip position is unknown")
         return lane
 
     def _calib_feed_to(self, lane: AFCLane, sensor_fn: Callable[[], bool],
@@ -3388,7 +3657,9 @@ class afcACE(afcUnit):
                 {"index": slot, "length": int(cap), "speed": int(speed)},
                 done_fn=sensor_fn)
             if not res.get("ok"):
-                return False, f"feed_filament failed: {res.get('error')}", 0.0
+                msg = f"feed_filament failed: {res.get('error')}"
+                self._recover_unknown_tip(lane, slot, msg)
+                return False, msg, 0.0
             started = None
             deadline = self.reactor.monotonic() + cap / speed + 60.0
             while self.reactor.monotonic() < deadline:
@@ -3396,11 +3667,16 @@ class afcACE(afcUnit):
                     tripped = self.reactor.monotonic()
                     ok, msg = self._halt(slot, "stop_feed_filament")
                     if not ok:
+                        self._recover_unknown_tip(lane, slot, msg)
                         return False, msg, 0.0
                     self.reactor.pause(self.reactor.monotonic() + 0.2)
                     if not sensor_fn():
+                        self._recover_unknown_tip(
+                            lane, slot, "sensor lost after feed stop")
                         return False, "sensor lost after feed stop", 0.0
                     if started is None:
+                        self._recover_unknown_tip(
+                            lane, slot, "sensor tripped before the ACE feed started")
                         return False, "sensor tripped before the ACE feed started", 0.0
                     mm = float(int(max(0.0, (tripped - started) * speed)))
                     if mm > cap:
@@ -3420,12 +3696,16 @@ class afcACE(afcUnit):
                       and not self._motion_active(slot, status)
                       and now >= started + SPIN_UP_S):
                     self._stop_motion(slot, "stop_feed_filament")
-                    return False, (f"sensor did not trigger within {cap:.0f}mm "
-                                   "— check the filament path"), 0.0
+                    msg = (f"sensor did not trigger within {cap:.0f}mm "
+                           "— check the filament path")
+                    self._recover_unknown_tip(lane, slot, msg)
+                    return False, msg, 0.0
                 self.reactor.pause(self.reactor.monotonic() + 0.05)
             self._stop_motion(slot, "stop_feed_filament")
-            return False, (f"sensor did not trigger within {cap:.0f}mm "
-                           "— check the filament path"), 0.0
+            msg = (f"sensor did not trigger within {cap:.0f}mm "
+                   "— check the filament path")
+            self._recover_unknown_tip(lane, slot, msg)
+            return False, msg, 0.0
         finally:
             self._operation_active = False
 
@@ -3460,26 +3740,34 @@ class afcACE(afcUnit):
         # Same feed-assist home a load uses. A feed_filament stop coasts less
         # past the hub, so a bowden measured from that stop is longer than the
         # load's hub-to-toolhead run and the load hits the toolhead sensor
-        # during the fast approach.
+        # during the fast approach. Hold the path lock across the park: the
+        # hub goes dark before the tip is behind the merger.
         self._operation_active = True
         try:
             ok, msg = self._home_hub(slot, hub_fn, cap)
+            if not ok:
+                self._recover_unknown_tip(lane, slot, f"Hub feed failed: {msg}")
+                raise gcmd.error(f"Hub feed failed: {msg}")
+            if park and clear > 0:
+                ok, msg = self._retract(slot, clear, self.retract_speed)
+                if not ok:
+                    self._recover_unknown_tip(
+                        lane, slot, f"Park behind hub failed: {msg}")
+                    raise gcmd.error(f"Park behind hub failed: {msg}")
+                if hub_fn():
+                    self._recover_unknown_tip(
+                        lane, slot,
+                        f"Hub still triggered after {clear:.0f}mm retract")
+                    raise gcmd.error(
+                        f"Hub still triggered after {clear:.0f}mm retract — "
+                        "raise CLEAR= or free the path")
+                self._mark_parked(lane)
+            else:
+                # Left at the hub on purpose for the bowden measure.
+                self._path_set("_unstaged").add(lane.name)
+                lane.loaded_to_hub = False
         finally:
             self._operation_active = False
-        if not ok:
-            raise gcmd.error(f"Hub feed failed: {msg}")
-        if park and clear > 0:
-            self._operation_active = True
-            try:
-                ok, msg = self._retract(slot, clear, self.retract_speed)
-            finally:
-                self._operation_active = False
-            if not ok:
-                raise gcmd.error(f"Park behind hub failed: {msg}")
-            if hub_fn():
-                raise gcmd.error(
-                    f"Hub still triggered after {clear:.0f}mm retract — "
-                    "raise CLEAR= or free the path")
         self.logger.info(
             f"{lane.name}: at hub"
             + (f", parked {clear:.0f}mm behind hub" if park and clear > 0
@@ -3544,7 +3832,9 @@ class afcACE(afcUnit):
         finally:
             self._operation_active = False
         if not ok:
+            self._mark_tip_unknown(lane)
             raise gcmd.error(f"Park after calibration failed: {msg}")
+        self._mark_parked(lane)
         bowden = lane.hub_obj.afc_bowden_length if lane.hub_obj else 0.0
         self.logger.info(
             f"{lane.name} path calibration done. Suggested printer.cfg:\n"
